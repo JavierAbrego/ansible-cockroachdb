@@ -1,0 +1,26 @@
+[Unit]
+Description=CockroachDB cluster node
+Requires=network.target
+
+[Service]
+Type=notify
+WorkingDirectory={{ cockroachdb_data_dir }}
+ExecStart={{ cockroachdb_home }}/bin/cockroach start \
+  --certs-dir={{ cockroachdb_certs_dir }} \
+  --store={{ cockroachdb_data_dir }} \
+  --listen-addr={{ ansible_default_ipv4.address | default(ansible_host) }}:{{ cockroachdb_listen_port }} \
+  --http-addr={{ ansible_default_ipv4.address | default(ansible_host) }}:{{ cockroachdb_http_port }} \
+  --join=10.30.0.2:{{ cockroachdb_listen_port }},10.30.0.3:{{ cockroachdb_listen_port }},10.30.0.4:{{ cockroachdb_listen_port }} \
+  --cache=.25 \
+  --max-sql-memory=.25 \
+  --background=false
+User={{ cockroachdb_user }}
+Group={{ cockroachdb_group }}
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cockroach
+
+[Install]
+WantedBy=multi-user.target

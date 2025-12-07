@@ -1,0 +1,249 @@
+---
+- name: Install and Configure CockroachDB Cluster
+  hosts: cockroachdb_nodes
+  become: no
+  vars:
+    cockroachdb_version: "v25.4.1"
+    cockroachdb_user: "cockroach"
+    cockroachdb_group: "cockroach"
+    cockroachdb_home: "/opt/cockroach"
+    cockroachdb_data_dir: "/data"
+    cockroachdb_certs_dir: "/var/lib/cockroach/certs"
+    cockroachdb_listen_port: 26257
+    cockroachdb_http_port: 8080
+    cockroachdb_nodes:
+      - { host: "10.30.0.2", name: "node1" }
+      - { host: "10.30.0.3", name: "node2" }
+      - { host: "10.30.0.4", name: "node3" }
+
+  tasks:
+    - name: Update package cache (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      ignore_errors: yes
+
+    - name: Update package cache (RedHat/CentOS)
+      yum:
+        update_cache: yes
+      when: ansible_os_family == "RedHat"
+      ignore_errors: yes
+
+    - name: Install required packages
+      package:
+        name:
+          - wget
+          - curl
+          - tar
+        state: present
+
+    - name: Create cockroach user and group
+      group:
+        name: "{{ cockroachdb_group }}"
+        state: present
+        system: yes
+
+    - name: Create cockroach user
+      user:
+        name: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        system: yes
+        shell: /bin/bash
+        home: "{{ cockroachdb_home }}"
+        create_home: yes
+
+    - name: Create CockroachDB directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: '0755'
+      loop:
+        - "{{ cockroachdb_home }}"
+        - "{{ cockroachdb_data_dir }}"
+        - "{{ cockroachdb_certs_dir }}"
+        - "{{ cockroachdb_home }}/bin"
+
+    - name: Download CockroachDB binary
+      get_url:
+        url: "https://binaries.cockroachdb.com/cockroach-{{ cockroachdb_version }}.linux-amd64.tgz"
+        dest: "/tmp/cockroach-{{ cockroachdb_version }}.linux-amd64.tgz"
+        mode: '0644'
+
+    - name: Extract CockroachDB binary
+      unarchive:
+        src: "/tmp/cockroach-{{ cockroachdb_version }}.linux-amd64.tgz"
+        dest: "/tmp/"
+        remote_src: yes
+
+    - name: Copy CockroachDB binary to installation directory
+      copy:
+        src: "/tmp/cockroach-{{ cockroachdb_version }}.linux-amd64/cockroach"
+        dest: "{{ cockroachdb_home }}/bin/cockroach"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: '0755'
+        remote_src: yes
+
+    - name: Create symlink for cockroach binary
+      file:
+        src: "{{ cockroachdb_home }}/bin/cockroach"
+        dest: "/usr/local/bin/cockroach"
+        state: link
+
+    - name: Generate CA certificate and key (only on first node)
+      command:
+        cmd: "{{ cockroachdb_home }}/bin/cockroach cert create-ca --certs-dir={{ cockroachdb_certs_dir }} --ca-key={{ cockroachdb_certs_dir }}/ca.key"
+        creates: "{{ cockroachdb_certs_dir }}/ca.crt"
+      become: false
+      when: inventory_hostname == 'node1'
+      run_once: true
+      delegate_to: node1
+
+    - name: Fix ownership of CA certificate
+      file:
+        path: "{{ cockroachdb_certs_dir }}/ca.crt"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: "0644"
+      when: inventory_hostname == 'node1'
+      run_once: true
+      delegate_to: node1
+
+    - name: Fix ownership of CA key
+      file:
+        path: "{{ cockroachdb_certs_dir }}/ca.key"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: "0600"
+      when: inventory_hostname == 'node1'
+      run_once: true
+      delegate_to: node1
+
+    - name: Fetch CA certificate from node1
+      fetch:
+        src: "{{ cockroachdb_certs_dir }}/ca.crt"
+        dest: "/tmp/ca.crt"
+        flat: yes
+      run_once: true
+      delegate_to: node1
+
+    - name: Fetch CA key from node1
+      fetch:
+        src: "{{ cockroachdb_certs_dir }}/ca.key"
+        dest: "/tmp/ca.key"
+        flat: yes
+      run_once: true
+      delegate_to: node1
+
+    - name: Copy CA certificate to all nodes
+      copy:
+        src: "/tmp/ca.crt"
+        dest: "{{ cockroachdb_certs_dir }}/ca.crt"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: '0644'
+
+    - name: Copy CA key to all nodes
+      copy:
+        src: "/tmp/ca.key"
+        dest: "{{ cockroachdb_certs_dir }}/ca.key"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: '0600'
+
+    - name: Generate node certificate for each node
+      command:
+        cmd: "{{ cockroachdb_home }}/bin/cockroach cert create-node {{ ansible_host }} localhost 127.0.0.1 {{ ansible_default_ipv4.address | default(ansible_host) }} --certs-dir={{ cockroachdb_certs_dir }} --ca-key={{ cockroachdb_certs_dir }}/ca.key"
+        creates: "{{ cockroachdb_certs_dir }}/node.crt"
+      become: false
+
+    - name: Fix ownership of node certificate
+      file:
+        path: "{{ cockroachdb_certs_dir }}/node.crt"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: "0644"
+      become: false
+
+    - name: Fix ownership of node key
+      file:
+        path: "{{ cockroachdb_certs_dir }}/node.key"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: "0600"
+      become: false
+
+    - name: Generate client root certificate (only on first node)
+      command:
+        cmd: "{{ cockroachdb_home }}/bin/cockroach cert create-client root --certs-dir={{ cockroachdb_certs_dir }} --ca-key={{ cockroachdb_certs_dir }}/ca.key"
+        creates: "{{ cockroachdb_certs_dir }}/client.root.crt"
+      become: false
+      when: inventory_hostname == 'node1'
+
+    - name: Fix ownership of client root certificate
+      file:
+        path: "{{ cockroachdb_certs_dir }}/client.root.crt"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: "0644"
+      when: inventory_hostname == 'node1'
+      become: false
+
+    - name: Fix ownership of client root key
+      file:
+        path: "{{ cockroachdb_certs_dir }}/client.root.key"
+        owner: "{{ cockroachdb_user }}"
+        group: "{{ cockroachdb_group }}"
+        mode: "0600"
+      when: inventory_hostname == 'node1'
+      become: false
+
+    - name: Create systemd service file
+      template:
+        src: cockroachdb.service.j2
+        dest: /etc/systemd/system/cockroachdb.service
+        mode: '0644'
+      notify: reload systemd
+
+    - name: Enable and start CockroachDB service
+      systemd:
+        name: cockroachdb
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Wait for CockroachDB to be ready
+      wait_for:
+        port: "{{ cockroachdb_http_port }}"
+        host: "{{ ansible_default_ipv4.address | default(ansible_host) }}"
+        delay: 10
+        timeout: 60
+
+    - name: Clean up temporary files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/cockroach-{{ cockroachdb_version }}.linux-amd64.tgz"
+        - "/tmp/cockroach-{{ cockroachdb_version }}.linux-amd64"
+        - "/tmp/ca.crt"
+        - "/tmp/ca.key"
+      ignore_errors: yes
+
+    - name: Verify CockroachDB installation
+      command: "{{ cockroachdb_home }}/bin/cockroach version"
+      register: cockroach_version
+      changed_when: false
+      become: false
+
+    - name: Display CockroachDB version
+      debug:
+        msg: "{{ cockroach_version.stdout }}"
+
+  handlers:
+    - name: reload systemd
+      systemd:
+        daemon_reload: yes
